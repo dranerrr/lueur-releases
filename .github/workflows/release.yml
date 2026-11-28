@@ -1,0 +1,174 @@
+name: Release lueur
+
+# Fabrique les installateurs Mac (.pkg) et Windows (.exe) à partir du dépôt privé dranerrr/lueur,
+# puis les publie dans les Releases de ce dépôt public (minutes GitHub Actions gratuites).
+# Lancer : onglet Actions → « Release lueur » → Run workflow.
+# Secret requis : LUEUR_SOURCE_TOKEN (jeton fine-grained, lecture seule du contenu de dranerrr/lueur).
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "branche, étiquette ou commit de dranerrr/lueur"
+        default: main
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_REPO: dranerrr/lueur
+  PLUGINVAL_VERSION: v1.0.4
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS,   os: macos-latest, pv: pluginval_macOS.zip,   pvbin: pluginval.app/Contents/MacOS/pluginval }
+          - { name: Windows, os: windows-2022, pv: pluginval_Windows.zip, pvbin: pluginval.exe }
+
+    steps:
+      - name: Sources (dépôt privé)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.LUEUR_SOURCE_TOKEN }}
+
+      - name: Outils macOS
+        if: runner.os == 'macOS'
+        run: brew install ninja
+
+      - name: WebView2 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Register-PackageSource -Name nugetRepository -Location https://www.nuget.org/api/v2 -ProviderName NuGet -Force -ErrorAction SilentlyContinue
+          Install-Package Microsoft.Web.WebView2 -Scope CurrentUser -RequiredVersion 1.0.1901.177 -Source nugetRepository -Force
+
+      - name: Cache des dépendances (JUCE, CLAP)
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configuration
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          else
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLUEUR_BUILD_LAB=ON -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+          fi
+
+      - name: Compilation
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Tests automatiques (LueurLab test)
+        if: runner.os == 'macOS'
+        run: build/LueurLab_artefacts/Release/LueurLab test
+
+      - name: Validation (pluginval)
+        shell: bash
+        run: |
+          curl -fsSL -o pv.zip "https://github.com/Tracktion/pluginval/releases/download/${PLUGINVAL_VERSION}/${{ matrix.pv }}"
+          unzip -q pv.zip -d pv
+          PV="pv/${{ matrix.pvbin }}"; chmod +x "$PV" || true
+          "$PV" --strictness-level 10 --skip-gui-tests --validate-in-process build/Lueur_artefacts/Release/VST3/lueur.vst3
+
+      - name: Validation Audio Unit (auval)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R build/Lueur_artefacts/Release/AU/lueur.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -v aufx Luer Drnn
+
+      - name: Version
+        id: v
+        shell: bash
+        run: echo "version=$(sed -n 's/^project(Lueur VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Installateur macOS (.pkg)
+        if: runner.os == 'macOS'
+        run: |
+          set -o pipefail
+          chmod +x scripts/make_mac_pkg.sh
+          PKG=$(scripts/make_mac_pkg.sh build/Lueur_artefacts/Release dist | tail -1)
+          test -f "$PKG" || { echo "installateur manquant"; exit 1; }
+          ditto -c -k --keepParent build/Lueur_artefacts/Release/Standalone/lueur.app "dist/lueur-${{ steps.v.outputs.version }}-macOS-app.zip"
+
+      - name: Installateur Windows (.exe)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & $iscc /DVersion=${{ steps.v.outputs.version }} "/DArtefacts=$PWD\build\Lueur_artefacts\Release" /Odist installer\windows.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Test-Path "dist\lueur-${{ steps.v.outputs.version }}-Windows.exe")) { exit 1 }
+
+      - name: Notes de version
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # la section du CHANGELOG qui correspond à cette version
+          V="${{ steps.v.outputs.version }}"
+          awk -v v="## $V" 'index($0,v)==1{f=1;next} /^## /{if(f)exit} f' CHANGELOG.md > notes.md
+          echo "$V" > version.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lueur-${{ matrix.name }}
+          path: |
+            dist/*
+            notes.md
+            version.txt
+          if-no-files-found: ignore
+
+  release:
+    name: Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - name: Préparation
+        id: v
+        run: |
+          V=$(cat out/version.txt)
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          find out -type f
+          cat > body.md <<EOF
+          ## installer lueur $V
+
+          | | fichier | installation |
+          |---|---|---|
+          | **Mac** (Apple Silicon et Intel, macOS 11+) | \`lueur-$V-macOS.pkg\` | double-clic → Continuer → Installer. Si macOS bloque : Réglages Système → Confidentialité et sécurité → « Ouvrir quand même » |
+          | **Windows** 10/11 (64 bits) | \`lueur-$V-Windows.exe\` | double-clic → Suivant → Installer. Si Windows affiche « Windows a protégé votre ordinateur » : Informations complémentaires → Exécuter quand même |
+
+          Ensuite, dans **Ableton** : Réglages → Plug-ins → active les VST3 système → **Rescanner** (sur Mac : Option + Rescanner). lueur est rangé sous **drann**.
+
+          \`lueur-$V-macOS-app.zip\` : l'application autonome Mac (facultatif).
+
+          ---
+
+          EOF
+          cat out/notes.md >> body.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.v.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: lueur ${{ steps.v.outputs.version }}
+          make_latest: true
+          files: |
+            out/**/*.pkg
+            out/**/*.exe
+            out/**/*.zip
+          fail_on_unmatched_files: true
+          body_path: body.md
