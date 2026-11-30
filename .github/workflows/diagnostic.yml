@@ -1,0 +1,78 @@
+name: Diagnostic lueur
+
+# Vérifie un build Mac AVEC l'interface (fenêtre du plugin, application autonome), ce que le workflow de
+# publication ne fait pas (pluginval y tourne sans interface). Ne publie rien.
+# Lancer : onglet Actions → « Diagnostic lueur » → Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "branche, étiquette ou commit de dranerrr/lueur"
+        default: main
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REPO: dranerrr/lueur
+  PLUGINVAL_VERSION: v1.0.4
+
+jobs:
+  mac:
+    name: macOS (interface)
+    runs-on: macos-latest
+    steps:
+      - name: Sources (dépôt privé)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.LUEUR_SOURCE_TOKEN }}
+
+      - name: Outils
+        run: brew install ninja
+
+      - name: Cache des dépendances (JUCE, CLAP)
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: deps-macOS-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Compilation (arm64, avec symboles)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_OSX_ARCHITECTURES=arm64
+          cmake --build build --parallel 4
+
+      - name: pluginval avec l'interface (VST3)
+        continue-on-error: true
+        run: |
+          curl -fsSL -o pv.zip "https://github.com/Tracktion/pluginval/releases/download/${PLUGINVAL_VERSION}/pluginval_macOS.zip"
+          unzip -q pv.zip -d pv
+          pv/pluginval.app/Contents/MacOS/pluginval --strictness-level 10 --validate-in-process --timeout-ms 600000 \
+            build/Lueur_artefacts/RelWithDebInfo/VST3/lueur.vst3 2>&1 | tee pluginval-gui.log
+
+      - name: Application autonome (20 s)
+        continue-on-error: true
+        run: |
+          APP=build/Lueur_artefacts/RelWithDebInfo/Standalone/lueur.app
+          /usr/libexec/PlistBuddy -c "Print" "$APP/Contents/Info.plist" | tee app-plist.txt
+          "$APP/Contents/MacOS/lueur" > app.log 2>&1 &
+          PID=$!
+          sleep 20
+          if kill -0 $PID 2>/dev/null; then echo "application : toujours ouverte après 20 s"; kill $PID; else wait $PID; echo "application : FERMÉE (code $?)"; fi | tee app-result.txt
+          cat app.log
+
+      - name: Rapports de plantage
+        if: always()
+        run: |
+          mkdir -p diag
+          cp pluginval-gui.log app-plist.txt app-result.txt app.log diag/ 2>/dev/null || true
+          find ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports -newer CMakeLists.txt \( -name '*.ips' -o -name '*.crash' \) -exec cp {} diag/ \; 2>/dev/null || true
+          ls -la diag
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: diagnostic-mac
+          path: diag
